@@ -2,25 +2,25 @@
 
 A high-performance WebSocket client library for Dart, optimized for **High-Frequency Trading (HFT)** and **scalper terminals**. Features automatic reconnection, pub/sub messaging, RPC support, and advanced HFT optimizations including message sequencing, batching, and synchronous hot paths.
 
-[![Tests](https://img.shields.io/badge/tests-26%20passed-brightgreen)](https://github.com/your-org/ws_client)
+[![Tests](https://img.shields.io/badge/tests-passing-brightgreen)](test/)
 [![Platform](https://img.shields.io/badge/platform-Flutter%20%7C%20Dart-blue)](https://dart.dev)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-## ✨ Key Features
+## Key Features
 
-### 🚀 HFT Optimizations
-- **Message Sequencing**: Guaranteed ordering with out-of-order buffer and gap detection
-- **Synchronous Hot Path**: Zero-async-overhead message processing for ultra-low latency
-- **Message Batching**: High-throughput batching with microsecond timeouts
-- **Binary Protocol**: Efficient binary message serialization
-- **Sequence Gap Tracking**: Real-time monitoring of message delivery gaps
+### HFT Optimizations
+- **Message Sequencing**: Ordered delivery with out-of-order buffer and gap detection
+- **Synchronous Hot Path**: Sync message processing for lower overhead handlers
+- **Message Batching**: Length-prefixed batching with configurable size/timeout
+- **Binary Protocol**: Length-prefixed UTF-8 JSON frames (not MessagePack/Protobuf)
+- **Sequence Gap Tracking**: Exposed via `sequenceInfo`
 
-### 🔌 Core Functionality
+### Core Functionality
 - **Automatic Reconnection**: Exponential backoff with configurable retry logic
-- **Pub/Sub Messaging**: Topic-based message distribution with persistent subscriptions
-- **RPC Support**: Request/response pattern with correlation IDs and timeouts
-- **Connection Health Monitoring**: Real-time latency, throughput, and error metrics
-- **Cross-Platform**: Native support for web (`HTMLTransport`) and native (`IOTransport`) platforms
+- **Pub/Sub Messaging**: Topic-based routing; optional server resubscribe via `resubscribePayload`
+- **RPC Support**: Request/response with correlation IDs and timeouts
+- **Connection Health Monitoring**: Latency (ping/pong RTT), throughput, and error metrics
+- **Cross-Platform**: Import transports separately (`io_adapter` / `html_adapter`) so web builds stay free of `dart:io`
 
 ### 📊 Production Features
 - **Real-Time Metrics**: Messages/sec, bytes/sec, latency tracking, reconnection counts
@@ -230,11 +230,28 @@ WebSocketOptions(
 ### Connection with Authentication
 
 ```dart
+// Native (dart:io) transports support headers.
 await client.connect(headers: {
   'Authorization': 'Bearer ${yourAuthToken}',
   'X-API-Key': yourApiKey,
   'User-Agent': 'TradingTerminal/1.0.0',
 });
+
+// Browser HTMLTransport ignores headers (WebSocket API limitation).
+// Prefer token query params or cookies for web auth.
+```
+
+### Server resubscribe after reconnect
+
+Local topic listeners survive reconnect. If your server needs an explicit subscribe message, set:
+
+```dart
+WebSocketOptions(
+  resubscribePayload: (topic) => {
+    'type': 'subscribe',
+    'topic': topic,
+  },
+)
 ```
 
 ## 📋 Message Protocol
@@ -278,9 +295,13 @@ The library supports two message protocols:
 }
 ```
 
-### Binary Protocol (HFT)
+### Binary Protocol
 
-Uses length-prefixed binary encoding for maximum throughput. Automatic JSON fallback for complex objects.
+Uses length-prefixed UTF-8 JSON frames:
+
+`[type:1=0][length:4 BE][utf8 json payload]`
+
+This is for lower framing overhead versus text WebSocket messages, not a compact binary schema. For MessagePack/Protobuf, serialize yourself and send `Uint8List` payloads.
 
 ## 🏗️ Architecture
 
@@ -382,46 +403,35 @@ class MockTransport implements Transport {
 }
 ```
 
-## 📊 Performance Benchmarks
+## Performance Notes
 
-Based on internal testing:
+Internal micro-benchmarks are not checked into this repo. Measure in your environment before relying on throughput or latency claims. The sync hot path avoids `async` scheduling in the receive handler; it does not remove JSON parse cost or isolate hop latency.
 
-- **Latency**: < 1ms synchronous hot path processing
-- **Throughput**: 50,000+ messages/second with batching
-- **Memory**: < 50MB for 1000-message queue
-- **Reconnection**: < 100ms for local network recovery
+## Limitations & Considerations
 
-## 🔧 Limitations & Considerations
+- **Queue Size**: Maximum 1000 messages in the offline send queue
+- **Memory Usage**: RPC requests are held until response or timeout
+- **Binary Protocol**: Length-prefixed UTF-8 JSON, not MessagePack/Protobuf
+- **Platform Differences**: Web transport cannot set custom HTTP headers
+- **Socket.IO adapter**: Vendor-oriented (`socketio_adapter.dart`); not a general Socket.IO client
 
-- **Queue Size**: Maximum 1000 messages in send queue
-- **Memory Usage**: RPC requests held in memory until timeout
-- **Binary Protocol**: JSON fallback for complex object serialization
-- **Platform Differences**: Web transport may have browser-specific limitations
+## Examples
 
-## 📁 Examples
+Use the Quick Start snippets above. Dedicated `example/` apps are not included in this package yet.
 
-See the [`example/`](example/) directory for production-ready implementations:
-
-- [`example/basic/`](example/basic/) - Basic WebSocket client usage
-- [`example/hft/`](example/hft/) - HFT-optimized client with sequencing
-- [`example/scalper_terminal/`](example/scalper_terminal/) - Trading terminal implementation
-- [`example/flutter/`](example/flutter/) - Flutter mobile/desktop integration
-
-## 🤝 Contributing
-
-Contributions welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
+## Contributing
 
 1. Fork the repository
 2. Create a feature branch
 3. Add tests for new functionality
-4. Ensure all tests pass
+4. Ensure all tests pass (`dart test`)
 5. Submit a pull request
 
-## 📄 License
+## License
 
 MIT License - see [LICENSE](LICENSE) file for details.
 
-## 🔗 Links
+## Links
 
 - [Dart WebSocket Guide](https://dart.dev/guides/libraries/web-sockets)
 - [WebSocket RFC 6455](https://tools.ietf.org/html/rfc6455)

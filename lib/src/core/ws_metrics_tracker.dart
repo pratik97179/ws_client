@@ -22,6 +22,9 @@ class MetricsTracker {
   /// Ping timestamps for latency calculation
   final Map<String, DateTime> _pingTimestamps = {};
 
+  /// Last measured round-trip latency from a completed ping/pong pair.
+  int? _lastLatencyMs;
+
   /// Metrics update timer
   Timer? _metricsTimer;
 
@@ -41,7 +44,6 @@ class MetricsTracker {
     _messagesInWindow = 0;
     _bytesInWindow = 0;
 
-    // Update metrics every second
     _metricsTimer?.cancel();
     _metricsTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       _updateMetrics();
@@ -53,12 +55,10 @@ class MetricsTracker {
     _metricsTimer?.cancel();
     _metricsTimer = null;
     _connectedSince = null;
-    _updateMetrics(); // Final update
+    _updateMetrics();
   }
 
   /// Record a message being sent.
-  ///
-  /// [messageSize] The size of the message in bytes (optional)
   void recordMessageSent([int? messageSize]) {
     _messagesSent++;
     if (messageSize != null) {
@@ -68,8 +68,6 @@ class MetricsTracker {
   }
 
   /// Record a message being received.
-  ///
-  /// [messageSize] The size of the message in bytes (optional)
   void recordMessageReceived([int? messageSize]) {
     _messagesReceived++;
     if (messageSize != null) {
@@ -79,19 +77,16 @@ class MetricsTracker {
   }
 
   /// Record a ping being sent for latency tracking.
-  ///
-  /// [pingId] Unique identifier for the ping
   void recordPingSent(String pingId) {
     _pingTimestamps[pingId] = DateTime.now();
   }
 
-  /// Record a pong being received and calculate latency.
-  ///
-  /// [pingId] The ping ID that this pong corresponds to
+  /// Record a pong being received and calculate round-trip latency.
   void recordPongReceived(String pingId) {
     final pingTime = _pingTimestamps.remove(pingId);
     if (pingTime != null) {
-      // Latency will be calculated in the next metrics update
+      _lastLatencyMs = DateTime.now().difference(pingTime).inMilliseconds;
+      _updateMetrics();
     }
   }
 
@@ -101,8 +96,6 @@ class MetricsTracker {
   }
 
   /// Record an error for metrics tracking.
-  ///
-  /// [error] The error that occurred
   void recordError(dynamic error) {
     final errorMsg = error.toString();
     _currentMetrics = ConnectionMetrics(
@@ -138,20 +131,13 @@ class MetricsTracker {
     _messagesInWindow = 0;
     _bytesInWindow = 0;
 
-    // Calculate latency from ping/pong
-    int? latencyMs;
-    if (_pingTimestamps.isNotEmpty) {
-      // Get average of recent pings (simple approach)
-      final recentPings = _pingTimestamps.values.toList()
-        ..sort((a, b) => b.compareTo(a));
-      if (recentPings.isNotEmpty) {
-        final oldestPing = recentPings.last;
-        latencyMs = now.difference(oldestPing).inMilliseconds;
-      }
-    }
+    // Drop stale unanswered pings older than 60s
+    _pingTimestamps.removeWhere(
+      (_, sentAt) => now.difference(sentAt) > const Duration(seconds: 60),
+    );
 
     _currentMetrics = ConnectionMetrics(
-      latencyMs: latencyMs,
+      latencyMs: _lastLatencyMs,
       messagesPerSecond: messagesPerSecond,
       bytesPerSecond: bytesPerSecond,
       totalMessagesReceived: _messagesReceived,
@@ -176,6 +162,7 @@ class MetricsTracker {
     _metricsWindowStart = null;
     _messagesInWindow = 0;
     _bytesInWindow = 0;
+    _lastLatencyMs = null;
     _pingTimestamps.clear();
   }
 

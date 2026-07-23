@@ -29,64 +29,48 @@ class MessageQueue {
   MessageQueue({required this.transport, required this.options});
 
   /// Send a message, either immediately or queue it if connection is unavailable.
-  ///
-  /// [data] The message data to send
-  /// Returns a Future that completes when the message is sent or queued
   Future<void> send(dynamic data) async {
     if (!transport.isOpen) {
-      // Enforce queue size limit
       if (_sendQueue.length >= _maxQueueSize) {
         throw Exception(
           'Send queue full ($_maxQueueSize messages). Connection not available.',
         );
       }
-      // preserve original semantics: queue *raw* data
       _sendQueue.add(data);
-      return Future.value();
+      return;
     }
 
-    // HFT: If batching enabled, add to batch buffer
     if (options.enableBatching) {
       _addToBatch(data);
-      return Future.value();
+      return;
     }
 
-    // Send immediately
     await _sendMessage(data);
   }
 
   /// Flush the send queue atomically, with batching support (HFT).
   Future<void> flushQueue() async {
-    // Prevent concurrent flushes
     if (_isFlushing) return;
     _isFlushing = true;
 
     try {
       final messagesToSend = <dynamic>[];
 
-      // Atomically copy all messages from queue
       while (_sendQueue.isNotEmpty) {
         messagesToSend.add(_sendQueue.removeAt(0));
       }
 
       if (messagesToSend.isEmpty) return;
 
-      // HFT: Batch messages if enabled
       if (options.enableBatching && messagesToSend.length > 1) {
         await _sendBatch(messagesToSend);
       } else {
-        // Send messages individually
-        for (final msg in messagesToSend) {
+        for (var i = 0; i < messagesToSend.length; i++) {
           if (!transport.isOpen) {
-            // Re-queue remaining messages if connection closed
-            _sendQueue.insertAll(
-              0,
-              messagesToSend.skip(messagesToSend.indexOf(msg)),
-            );
+            _sendQueue.insertAll(0, messagesToSend.sublist(i));
             break;
           }
-
-          await _sendMessage(msg);
+          await _sendMessage(messagesToSend[i]);
         }
       }
     } finally {
@@ -100,14 +84,12 @@ class MessageQueue {
     if (serialized is Uint8List) {
       _batchBuffer.add(serialized);
     } else if (serialized is String) {
-      _batchBuffer.add(Uint8List.fromList(serialized.codeUnits));
+      _batchBuffer.add(Uint8List.fromList(utf8.encode(serialized)));
     }
 
-    // Send batch if full
     if (_batchBuffer.length >= options.batchSize) {
       _flushBatch();
     } else {
-      // Start batch timer if not already started
       _batchTimer ??= Timer(options.batchTimeout, () {
         _flushBatch();
       });
@@ -130,7 +112,6 @@ class MessageQueue {
   /// Send a batch of messages.
   Future<void> _sendBatch(List<dynamic> messages) async {
     if (!transport.isOpen) {
-      // Re-queue all messages
       _sendQueue.insertAll(0, messages);
       return;
     }
@@ -141,35 +122,31 @@ class MessageQueue {
       if (out is Uint8List) {
         serializedBatch.add(out);
       } else if (out is String) {
-        serializedBatch.add(Uint8List.fromList(out.codeUnits));
+        serializedBatch.add(Uint8List.fromList(utf8.encode(out)));
       }
     }
 
     await _sendBatchFromBuffer(serializedBatch);
   }
 
-  /// Send a batch of serialized messages.
+  /// Send a batch of serialized messages as length-prefixed frames.
   Future<void> _sendBatchFromBuffer(List<Uint8List> batch) async {
     try {
-      // Combine into single batch
       final batchSize = batch.fold<int>(0, (sum, msg) => sum + msg.length + 4);
       final combined = Uint8List(batchSize);
       int offset = 0;
 
       for (final msg in batch) {
-        // Write length (4 bytes)
         combined[offset++] = (msg.length >> 24) & 0xFF;
         combined[offset++] = (msg.length >> 16) & 0xFF;
         combined[offset++] = (msg.length >> 8) & 0xFF;
         combined[offset++] = msg.length & 0xFF;
-        // Write message
         combined.setRange(offset, offset + msg.length, msg);
         offset += msg.length;
       }
 
       await transport.send(combined);
     } catch (e) {
-      // Re-queue messages on failure
       for (final msg in batch.reversed) {
         if (_sendQueue.length < _maxQueueSize) {
           _sendQueue.insert(0, msg);
@@ -185,17 +162,14 @@ class MessageQueue {
     await transport.send(out);
   }
 
-  /// Serialize message based on protocol (HFT-optimized).
+  /// Serialize message based on protocol.
   dynamic _serialize(dynamic message) {
-    // If already binary, return as-is (zero-copy)
     if (message is Uint8List) return message;
 
-    // If string and binary protocol, convert to bytes
     if (message is String && options.protocol == MessageProtocol.binary) {
-      return Uint8List.fromList(message.codeUnits);
+      return _frameBinaryJson(message);
     }
 
-    // JSON protocol
     if (options.protocol == MessageProtocol.json) {
       if (message is String) return message;
       try {
@@ -205,33 +179,36 @@ class MessageQueue {
       }
     }
 
-    // Binary protocol - simple binary format
     return _serializeBinary(message);
   }
 
-  /// Serialize to binary format (HFT-optimized).
+  /// Serialize to length-prefixed UTF-8 JSON binary frames.
+  ///
+  /// Frame: `[type:1=JSON][length:4 BE][utf8 payload]`.
   Uint8List _serializeBinary(dynamic message) {
-    // Simple binary format: [type][length][data]
-    // Type: 0=Map, 1=String, 2=Uint8List
-    // This is a simplified binary format - for production HFT, use MessagePack/Protobuf
-
-    if (message is Map) {
-      // For now, fall back to JSON encoding for Maps in binary mode
-      // In production, implement proper binary serialization
-      final jsonStr = jsonEncode(message);
-      return Uint8List.fromList(jsonStr.codeUnits);
-    }
-
+    late final String jsonStr;
     if (message is String) {
-      return Uint8List.fromList(message.codeUnits);
+      jsonStr = message;
+    } else {
+      try {
+        jsonStr = jsonEncode(message);
+      } catch (_) {
+        jsonStr = message.toString();
+      }
     }
+    return _frameBinaryJson(jsonStr);
+  }
 
-    if (message is Uint8List) {
-      return message; // Zero-copy
-    }
-
-    // Fallback
-    return Uint8List.fromList(message.toString().codeUnits);
+  Uint8List _frameBinaryJson(String jsonStr) {
+    final bytes = utf8.encode(jsonStr);
+    final out = Uint8List(5 + bytes.length);
+    out[0] = 0; // JSON type
+    out[1] = (bytes.length >> 24) & 0xFF;
+    out[2] = (bytes.length >> 16) & 0xFF;
+    out[3] = (bytes.length >> 8) & 0xFF;
+    out[4] = bytes.length & 0xFF;
+    out.setRange(5, 5 + bytes.length, bytes);
+    return out;
   }
 
   /// Get the current queue size.

@@ -1,6 +1,6 @@
 name: ws_client
 description: A robust WebSocket client library for Dart with automatic reconnection, pub/sub, and RPC support.
-version: 1.0.0
+version: 1.0.1
 # repository: https://github.com/your-org/ws_client
 # homepage: https://github.com/your-org/ws_client
 

@@ -58,9 +58,11 @@ class WebSocketClient {
   ConnectionMetrics get metrics => _metricsTracker.currentMetrics;
 
   /// Sequence gap information for HFT.
-  /// Returns the expected sequence number and last received sequence.
   ({int expected, int? lastReceived, bool hasGap}) get sequenceInfo =>
       _hftOptimizations.sequenceInfo;
+
+  /// Topics currently subscribed on the client.
+  Set<String> get subscribedTopics => _messageRouter.subscribedTopics;
 
   WebSocketClient({
     required this.url,
@@ -106,14 +108,7 @@ class WebSocketClient {
         throw Exception('Transport connected but not open');
       }
 
-      _setStatus(ConnectionStatus.connected);
-      _isReconnecting = false;
-      await _messageQueue.flushQueue();
-      _startPing();
-      _metricsTracker.startTracking();
-      _reconnectSubscriptions();
-
-      _reconnectBuffer.clear();
+      await _completeConnection();
     } catch (e) {
       _setStatus(ConnectionStatus.disconnected);
       rethrow;
@@ -158,8 +153,17 @@ class WebSocketClient {
         _handleDisconnect();
       }
     }, onError: (_) {});
+  }
 
+  /// Shared post-connect setup for initial connect and successful reconnect.
+  Future<void> _completeConnection() async {
+    _setStatus(ConnectionStatus.connected);
+    _isReconnecting = false;
     await _processReconnectBuffer();
+    await _messageQueue.flushQueue();
+    _startPing();
+    _metricsTracker.startTracking();
+    await _reconnectSubscriptions();
   }
 
   /// Processes incoming messages asynchronously to avoid blocking event loop.
@@ -171,29 +175,16 @@ class WebSocketClient {
     }
   }
 
-  /// Processes buffered messages from reconnection.
+  /// Delivers topic messages buffered while the client was reconnecting.
   Future<void> _processReconnectBuffer() async {
     if (_reconnectBuffer.isEmpty) return;
 
     final buffer = List<dynamic>.from(_reconnectBuffer);
     _reconnectBuffer.clear();
 
-    for (final raw in buffer) {
+    for (final msg in buffer) {
       try {
-        dynamic msg = raw;
-        if (raw is String) {
-          try {
-            await Future.microtask(() {
-              msg = jsonDecode(raw);
-            });
-          } catch (_) {
-            msg = raw;
-          }
-        }
-
-        if (msg is Map && msg.containsKey('topic')) {
-          _messageRouter.routeMessage(msg, false);
-        }
+        _messageRouter.routeMessage(msg);
       } catch (_) {}
     }
   }
@@ -213,6 +204,7 @@ class WebSocketClient {
     _isReconnecting = true;
     _metricsTracker.recordReconnection();
     _metricsTracker.stopTracking();
+    _pingTimer?.cancel();
 
     try {
       await _retryLoop();
@@ -240,12 +232,7 @@ class WebSocketClient {
           continue;
         }
 
-        _setStatus(ConnectionStatus.connected);
-        _isReconnecting = false;
-        await _messageQueue.flushQueue();
-        _startPing();
-        _metricsTracker.startTracking();
-        _reconnectSubscriptions();
+        await _completeConnection();
         return;
       } catch (_) {
         // Ignore connection errors and retry with backoff
@@ -284,26 +271,11 @@ class WebSocketClient {
   /// Handles incoming message with synchronous hot path for HFT.
   void _handleIncomingSync(dynamic raw) {
     final msg = _hftOptimizations.deserializeSync(raw);
-    _processIncomingMessage(msg, raw);
+    _processIncomingMessage(msg);
   }
 
   /// Handles incoming message with async path for compatibility.
   Future<void> _handleIncoming(dynamic raw) async {
-    if (raw is String) {
-      try {
-        final parsed = jsonDecode(raw);
-        if (parsed is Map && parsed['type'] == 'pong') {
-          _handlePong(Map<String, dynamic>.from(parsed));
-          return;
-        }
-      } catch (_) {}
-    }
-
-    if (options.useSyncHotPath) {
-      _handleIncomingSync(raw);
-      return;
-    }
-
     dynamic msg;
     if (raw is String) {
       try {
@@ -315,19 +287,26 @@ class WebSocketClient {
       msg = _hftOptimizations.deserializeSync(raw);
     }
 
-    await _processIncomingMessageAsync(msg, raw);
+    _processIncomingMessage(msg);
   }
 
-  /// Processes incoming message synchronously for HFT.
-  void _processIncomingMessage(dynamic msg, dynamic raw) {
-    _hftOptimizations.processWithSequence(msg, () {
-      _messageRouter.routeMessage(msg, _isReconnecting);
+  /// Processes incoming message, buffering topic events during reconnect.
+  void _processIncomingMessage(dynamic msg) {
+    if (msg is Map && msg['type'] == 'pong') {
+      _handlePong(Map<String, dynamic>.from(msg));
+      return;
+    }
+
+    _hftOptimizations.processWithSequence(msg, (orderedMsg) {
+      if (_isReconnecting &&
+          orderedMsg is Map &&
+          orderedMsg.containsKey('topic') &&
+          !orderedMsg.containsKey('cid')) {
+        _reconnectBuffer.add(orderedMsg);
+        return;
+      }
+      _messageRouter.routeMessage(orderedMsg);
     });
-  }
-
-  /// Processes incoming message asynchronously for compatibility.
-  Future<void> _processIncomingMessageAsync(dynamic msg, dynamic raw) async {
-    _processIncomingMessage(msg, raw);
   }
 
   /// Handles pong responses for latency tracking.
@@ -394,7 +373,19 @@ class WebSocketClient {
     }
   }
 
-  void _reconnectSubscriptions() {}
+  /// Re-sends server subscription messages when [WebSocketOptions.resubscribePayload] is set.
+  Future<void> _reconnectSubscriptions() async {
+    final builder = options.resubscribePayload;
+    if (builder == null) return;
+
+    for (final topic in _messageRouter.subscribedTopics) {
+      try {
+        await send(builder(topic));
+      } catch (e) {
+        _reportError(e);
+      }
+    }
+  }
 
   Future<void> dispose() async {
     await close();

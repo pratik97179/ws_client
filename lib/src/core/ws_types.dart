@@ -36,6 +36,14 @@ class WebSocketOptions {
   /// WARNING: Only use if you don't need async operations in message handlers
   final bool useSyncHotPath;
 
+  /// Optional builder for server-side resubscribe messages after reconnect.
+  ///
+  /// Local topic streams already survive reconnect. When this is set, the client
+  /// sends `resubscribePayload(topic)` for each subscribed topic after the
+  /// transport is connected again. Leave null if the server does not require
+  /// explicit resubscribe messages.
+  final dynamic Function(String topic)? resubscribePayload;
+
   const WebSocketOptions({
     this.pingInterval = const Duration(seconds: 15),
     this.initialBackoff = const Duration(seconds: 1),
@@ -46,9 +54,12 @@ class WebSocketOptions {
     this.batchSize = 10,
     this.batchTimeout = const Duration(milliseconds: 1),
     this.useSyncHotPath = false,
+    this.resubscribePayload,
   });
 
   /// Creates HFT-optimized options for high-frequency trading scenarios.
+  ///
+  /// Binary protocol uses length-prefixed UTF-8 JSON frames (not MessagePack).
   const WebSocketOptions.hft({
     this.pingInterval = const Duration(seconds: 30),
     this.initialBackoff = const Duration(milliseconds: 100),
@@ -59,6 +70,7 @@ class WebSocketOptions {
     this.batchSize = 20,
     this.batchTimeout = const Duration(microseconds: 100),
     this.useSyncHotPath = true,
+    this.resubscribePayload,
   });
 }
 

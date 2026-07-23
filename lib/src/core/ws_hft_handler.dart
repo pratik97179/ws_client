@@ -36,9 +36,6 @@ class HFTOptimizations {
   }
 
   /// Add sequence number to outgoing message (HFT).
-  ///
-  /// [message] The message to add sequencing to
-  /// Returns the message with sequence number added if sequencing is enabled
   Map<String, dynamic> addSequenceNumber(Map<String, dynamic> message) {
     if (options.enableSequenceNumbers) {
       message['seq'] = ++_sequenceNumber;
@@ -48,11 +45,14 @@ class HFTOptimizations {
 
   /// Processes incoming message with sequence checking for HFT.
   ///
-  /// [rawMessage] The raw incoming message.
-  /// [process] Function to call when the message should be processed.
-  void processWithSequence(dynamic rawMessage, Function() process) {
+  /// [process] is invoked for each message in order (including previously
+  /// buffered out-of-order messages once the gap is filled).
+  void processWithSequence(
+    dynamic rawMessage,
+    void Function(dynamic message) process,
+  ) {
     if (!options.enableSequenceNumbers) {
-      process();
+      process(rawMessage);
       return;
     }
 
@@ -65,42 +65,43 @@ class HFTOptimizations {
       }
     }
 
-    final seq = msg is Map<String, dynamic> ? msg['seq'] as int? : null;
+    final seq = msg is Map ? msg['seq'] as int? : null;
     if (seq == null) {
-      process();
+      process(msg);
       return;
     }
 
     if (seq == _expectedSequenceNumber) {
-      process();
+      process(msg);
       _expectedSequenceNumber++;
       _lastReceivedSequence = seq;
-
-      _processOutOfOrderBuffer();
+      _drainOutOfOrderBuffer(process);
     } else if (seq > _expectedSequenceNumber) {
       if (_outOfOrderBuffer.length < _maxOutOfOrderBufferSize) {
         _outOfOrderBuffer[seq] = msg;
       }
-    } else {}
+    }
+    // seq < expected: duplicate or late; drop
   }
 
-  /// Processes buffered out-of-order messages for HFT.
-  void _processOutOfOrderBuffer() {
+  /// Delivers buffered messages that are now contiguous with the expected seq.
+  void _drainOutOfOrderBuffer(void Function(dynamic message) process) {
     while (_outOfOrderBuffer.containsKey(_expectedSequenceNumber)) {
-      _outOfOrderBuffer.remove(_expectedSequenceNumber);
+      final buffered = _outOfOrderBuffer.remove(_expectedSequenceNumber)!;
+      process(buffered);
+      _lastReceivedSequence = _expectedSequenceNumber;
       _expectedSequenceNumber++;
-      _lastReceivedSequence = _expectedSequenceNumber - 1;
     }
   }
 
   /// Deserializes message synchronously for HFT hot path.
-  ///
-  /// [raw] The raw message data.
-  /// Returns the deserialized message.
   dynamic deserializeSync(dynamic raw) {
     if (options.protocol == MessageProtocol.binary) {
       if (raw is Uint8List) {
         return _deserializeBinary(raw);
+      }
+      if (raw is List<int>) {
+        return _deserializeBinary(Uint8List.fromList(raw));
       }
       if (raw is String) {
         try {
@@ -123,11 +124,26 @@ class HFTOptimizations {
     return raw;
   }
 
-  /// Deserializes from binary format for HFT.
+  /// Deserializes length-prefixed UTF-8 JSON binary frames.
+  ///
+  /// Frame: `[type:1][length:4 BE][payload]`. Type `0` = JSON.
+  /// Falls back to treating the whole buffer as UTF-8 JSON for compatibility.
   dynamic _deserializeBinary(Uint8List data) {
+    if (data.length >= 5 && data[0] == 0) {
+      final len =
+          (data[1] << 24) | (data[2] << 16) | (data[3] << 8) | data[4];
+      if (len >= 0 && 5 + len <= data.length) {
+        try {
+          final str = utf8.decode(data.sublist(5, 5 + len));
+          return jsonDecode(str);
+        } catch (_) {
+          // fall through
+        }
+      }
+    }
+
     try {
-      final str = String.fromCharCodes(data);
-      return jsonDecode(str);
+      return jsonDecode(utf8.decode(data));
     } catch (_) {
       return data;
     }
@@ -156,7 +172,7 @@ class HFTOptimizations {
   /// Reset HFT state (useful for testing or reconnection).
   void reset() {
     _sequenceNumber = 0;
-    _expectedSequenceNumber = 0;
+    _expectedSequenceNumber = 1;
     _outOfOrderBuffer.clear();
     _lastReceivedSequence = null;
   }
